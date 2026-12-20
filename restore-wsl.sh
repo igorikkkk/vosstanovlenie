@@ -34,32 +34,55 @@ if step clone "Скачиваю систему Claude"; then
   done_ clone
 fi
 
-# keys: main key with the password, or the paper recovery key
-export GNUPGHOME=$HOME/.restore-gnupg; mkdir -p -m 700 "$GNUPGHOME"
+# keys: main key with the password, or the paper recovery key.
+# Asked on every run (the keyring is temporary) and checked at once by a trial decryption.
+export GNUPGHOME=""
 PASS=""
-if [ "${RESTORE_SKIP_KEYS:-0}" != 1 ]; then
-  if [ -z "$(gpg --list-secret-keys 2>/dev/null)" ]; then
-    read -rp "Помнишь пароль резервной копии? (д/н) " a
-    if [ "$a" = н ] || [ "$a" = n ]; then
+# the passphrase goes through fd 3: stdin carries the encrypted data
+dec() { gpg --batch -q --pinentry-mode loopback --passphrase-fd 3 -d "$@" 3< <(printf '%s' "$PASS"); }
+drop_keyring() { [ -n "$GNUPGHOME" ] || return 0; gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf "$GNUPGHOME"; }
+fresh_keyring() { drop_keyring; GNUPGHOME=$(mktemp -d "$HOME/$1"); }
+trap drop_keyring EXIT
+# $1 = key text. Trial decryption right away, because import alone accepts a wrong password.
+# Two folder names: gpg 2.4.8 wrongly says "Bad passphrase" for some lengths of the GNUPGHOME path.
+load_key() {
+  local t
+  for t in .rk.XXXXXX .restore-keyring-second-attempt-with-a-longer-name.XXXXXX; do
+    fresh_keyring "$t"
+    gpg --batch -q --pinentry-mode loopback --passphrase-fd 3 --import 3< <(printf '%s' "$PASS") <<<"$1" 2>/dev/null || continue
+    dec "$REPO/secrets/secrets-latest.tar.gz.gpg" >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+ask_key() {
+  local a k l
+  read -rp "Помнишь пароль резервной копии? (д/н) " a || exit 1
+  case "$a" in
+    н|Н|n|N)
       say "Отсканируй QR с бумажного листа телефоном, вставь сюда весь текст ключа (с BEGIN по END) и нажми Enter:"
-      K=""; while IFS= read -r l; do K+="$l"$'\n'; [[ $l == *"END PGP PRIVATE KEY BLOCK"* ]] && break; done
-      printf '%s' "$K" | gpg --batch -q --import
-    else
-      read -rsp "Пароль: " PASS; echo
-      printf '%s' "$PASS" | gpg --batch -q --pinentry-mode loopback --passphrase-fd 0 --import "$REPO/secrets/backup-private.asc"
-    fi
-  fi
+      PASS=""; k=""; while IFS= read -r l; do k+="$l"$'\n'; [[ $l == *"END PGP PRIVATE KEY BLOCK"* ]] && break; done
+      load_key "$k";;
+    *)
+      read -rsp "Пароль (буквы на экране не видны): " PASS || exit 1; echo
+      load_key "$(cat "$REPO/secrets/backup-private.asc")";;
+  esac
+}
+if [ "${RESTORE_SKIP_KEYS:-0}" != 1 ] && { [ ! -f "$ST/system.done" ] || [ ! -f "$ST/heavy.done" ]; }; then
+  until ask_key; do say "Не подошло. Попробуй ещё раз."; done
+  say "Ключ подошёл."
 fi
-dec() { printf '%s' "$PASS" | gpg --batch -q --pinentry-mode loopback --passphrase-fd 0 -d "$@"; }
 
 if step system "Система Claude: память, скиллы, настройки"; then
   RESTORE_YES=1 RESTORE_NO_SECRETS=1 bash "$REPO/home/tools/claude-backup/restore.sh" "$REPO"
   if [ "${RESTORE_SKIP_KEYS:-0}" != 1 ]; then
-    dec "$REPO/secrets/secrets-latest.tar.gz.gpg" | tar -C "$HOME" -xzf -
+    dec "$REPO/secrets/secrets-latest.tar.gz.gpg" | tar -C "$HOME" -xzf - --exclude=.config/gh   # keep today's GitHub login, the old token may be revoked
     rm -f "$HOME/.claude/.credentials.json"
   fi
   done_ system
 fi
+
+# the restored .gitconfig points at the old computer's gh path: set it again, or no product can be cloned
+gh auth setup-git
 
 if [ -n "${RESTORE_TARGET_PROFILE:-}" ]; then
   PROFILE=$RESTORE_TARGET_PROFILE
@@ -104,5 +127,4 @@ if step task "Ежедневная копия на этом компьютере
   if command -v powershell.exe >/dev/null; then bash "$HOME/tools/claude-backup/install-task.sh"; fi
   done_ task
 fi
-rm -rf "$GNUPGHOME"
 say "Готово. Осталось руками: список в $HOME/tools/claude-backup/RESTORE.md, раздел «Что сделать руками». Первым делом: claude, затем /login."
