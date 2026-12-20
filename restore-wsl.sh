@@ -41,16 +41,19 @@ PASS=""
 # the passphrase goes through fd 3: stdin carries the encrypted data
 dec() { gpg --batch -q --pinentry-mode loopback --passphrase-fd 3 -d "$@" 3< <(printf '%s' "$PASS"); }
 drop_keyring() { [ -n "$GNUPGHOME" ] || return 0; gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf "$GNUPGHOME"; }
-fresh_keyring() { drop_keyring; GNUPGHOME=$(mktemp -d "$HOME/$1"); }
+fresh_keyring() { drop_keyring; GNUPGHOME=$(mktemp -d "$HOME/.rk$1.XXXXXX"); }
 trap drop_keyring EXIT
 # $1 = key text. Trial decryption right away, because import alone accepts a wrong password.
-# Two folder names: gpg 2.4.8 wrongly says "Bad passphrase" for some lengths of the GNUPGHOME path.
+# gpg 2.4.8 says "Bad passphrase" to a CORRECT password for some lengths of the GNUPGHOME path; a repeat or a folder
+# name of another length helps, and a folder that worked once keeps working. So: 10 lengths, 3 tries each.
+KEYTEXT=""
 load_key() {
-  local t
-  for t in .rk.XXXXXX .restore-keyring-second-attempt-with-a-longer-name.XXXXXX; do
-    fresh_keyring "$t"
-    gpg --batch -q --pinentry-mode loopback --passphrase-fd 3 --import 3< <(printf '%s' "$PASS") <<<"$1" 2>/dev/null || continue
-    dec "$REPO/secrets/secrets-latest.tar.gz.gpg" >/dev/null 2>&1 && return 0
+  local pad="" i n
+  KEYTEXT=$1
+  for n in 1 2 3 4 5 6 7 8 9 10; do
+    fresh_keyring "$pad"; pad+="-try$n"
+    gpg --batch -q --pinentry-mode loopback --passphrase-fd 3 --import 3< <(printf '%s' "$PASS") <<<"$KEYTEXT" 2>/dev/null || continue
+    for i in 1 2 3; do dec "$REPO/secrets/secrets-latest.tar.gz.gpg" >/dev/null 2>&1 && return 0; done
   done
   return 1
 }
@@ -63,7 +66,7 @@ ask_key() {
       PASS=""; k=""; while IFS= read -r l; do k+="$l"$'\n'; [[ $l == *"END PGP PRIVATE KEY BLOCK"* ]] && break; done
       load_key "$k";;
     *)
-      read -rsp "Пароль (буквы на экране не видны): " PASS || exit 1; echo
+      read -rsp "Пароль (буквы на экране не видны): " PASS || exit 1; echo; echo "Проверяю, это до минуты..."
       load_key "$(cat "$REPO/secrets/backup-private.asc")";;
   esac
 }
@@ -115,7 +118,12 @@ if [ "${RESTORE_SKIP_HEAVY:-0}" != 1 ] && step heavy "Тяжёлые файлы,
   T=$HOME/.restore-heavy; rm -rf "$T"; mkdir -p "$T/parts" "$T/x"
   tag=$(gh release list --repo "$OWNER/heavy-vault" --exclude-drafts --limit 1 --json tagName -q '.[0].tagName')
   gh release download "$tag" --repo "$OWNER/heavy-vault" -D "$T/parts"
-  cat "$T"/parts/heavy.tar.gpg.* | dec | tar -C "$T/x" -xf -
+  ok=0
+  for try in 1 2 3; do
+    cat "$T"/parts/heavy.tar.gpg.* | dec | tar -C "$T/x" -xf - && { ok=1; break; }
+    load_key "$KEYTEXT" || true
+  done
+  [ "$ok" = 1 ] || { say "Архив тяжёлых файлов не открылся. Запусти команду ещё раз."; exit 1; }
   [ -d "$T/x/mnt/c/Users/Machenike" ] && rsync -rlt "$T/x/mnt/c/Users/Machenike/" "$PROFILE/"
   [ -d "$T/x/home/machenike/.cache/heavy-tmp/db" ] && { mkdir -p "$HOME/server-db"; mv "$T/x/home/machenike/.cache/heavy-tmp/db/"* "$HOME/server-db/"; rm -rf "$T/x/home/machenike/.cache"; }
   [ -d "$T/x/home/machenike" ] && rsync -rlt "$T/x/home/machenike/" "$HOME/"
