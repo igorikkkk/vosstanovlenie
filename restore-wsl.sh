@@ -75,8 +75,17 @@ if [ "${RESTORE_SKIP_KEYS:-0}" != 1 ] && { [ ! -f "$ST/system.done" ] || [ ! -f 
   say "Ключ подошёл."
 fi
 
+if [ -n "${RESTORE_TARGET_PROFILE:-}" ]; then
+  PROFILE=$RESTORE_TARGET_PROFILE
+else
+  PROFILE=$(wslpath "$(cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')")
+fi
+mkdir -p "$PROFILE"
+map() { case "$1" in /mnt/c/Users/Machenike*) echo "$PROFILE${1#/mnt/c/Users/Machenike}";; *) echo "$1";; esac; }
+
 if step system "Система Claude: память, скиллы, настройки"; then
-  RESTORE_YES=1 RESTORE_NO_SECRETS=1 bash "$REPO/home/tools/claude-backup/restore.sh" "$REPO"
+  # RESTORE_PROFILE: restore.sh must write the Windows .claude to the same profile as the products (and never past the test profile)
+  RESTORE_YES=1 RESTORE_NO_SECRETS=1 RESTORE_PROFILE="$PROFILE" bash "${RESTORE_SH:-$REPO/home/tools/claude-backup/restore.sh}" "$REPO"
   if [ "${RESTORE_SKIP_KEYS:-0}" != 1 ]; then
     dec "$REPO/secrets/secrets-latest.tar.gz.gpg" | tar -C "$HOME" -xzf - --exclude=.config/gh   # keep today's GitHub login, the old token may be revoked
     rm -f "$HOME/.claude/.credentials.json"
@@ -87,37 +96,69 @@ fi
 # the restored .gitconfig points at the old computer's gh path: set it again, or no product can be cloned
 gh auth setup-git
 
-if [ -n "${RESTORE_TARGET_PROFILE:-}" ]; then
-  PROFILE=$RESTORE_TARGET_PROFILE
-else
-  PROFILE=$(wslpath "$(cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')")
-fi
-mkdir -p "$PROFILE"
-map() { case "$1" in /mnt/c/Users/Machenike*) echo "$PROFILE${1#/mnt/c/Users/Machenike}";; *) echo "$1";; esac; }
 
+# one lost connection must not stop the other products: 4 tries, clone into a temporary folder, then rename
+clone() {
+  local url=$1 dst=$2 t try
+  [ -d "$dst/.git" ] && return 0
+  t="$dst.part"; mkdir -p "$(dirname "$dst")"
+  for try in 1 2 3 4; do
+    rm -rf "$t"
+    if git clone -q "$url" "$t"; then
+      if [ -d "$dst" ]; then rsync -rlt "$t/" "$dst/" && rm -rf "$t"; else mv "$t" "$dst"; fi
+      return 0
+    fi
+    sleep $((try*10))
+  done
+  rm -rf "$t"; return 1
+}
+# git product: the branch that was open on the old computer (branches.tsv, written by push_products.py),
+# plus the uncommitted work from backup/auto when it grew from the tip of that branch
+open_branch() {
+  local slug=$1 dst=$2 br
+  br=$(awk -F'\t' -v s="$slug" '$1==s{print $2}' "$HOME/tools/claude-backup/branches.tsv" 2>/dev/null || true)
+  if [ -n "$br" ] && [ "$br" != "$(git -C "$dst" branch --show-current)" ]; then
+    git -C "$dst" checkout -q "$br" && echo "     открыта рабочая ветка $br"
+  fi
+  if git -C "$dst" rev-parse -q --verify origin/backup/auto >/dev/null; then
+    if [ "$(git -C "$dst" rev-parse -q --verify 'origin/backup/auto^' || true)" = "$(git -C "$dst" rev-parse HEAD)" ]; then
+      git -C "$dst" restore --source=origin/backup/auto --worktree -- . && echo "     незакоммиченная работа возвращена в папку"
+    else
+      echo "     есть старая незакоммиченная работа: ветка origin/backup/auto"
+    fi
+  fi
+}
 if step products "Продукты"; then
   M=$HOME/tools/claude-backup/products.json
-  n=0; total=$(jq '.products|length' "$M")
+  n=0; total=$(jq '.products|length' "$M"); failed=()
   while IFS=$'\t' read -r slug kind src; do
-    dst=$(map "$src")
+    dst=$(map "$src"); n=$((n+1)); url="https://github.com/$OWNER/p-$slug.git"
     if [ "$kind" = git ]; then
-      [ -d "$dst/.git" ] || { mkdir -p "$(dirname "$dst")"; git clone -q "https://github.com/$OWNER/p-$slug.git" "$dst"; }
-      git -C "$dst" ls-remote --exit-code origin refs/heads/backup/auto >/dev/null 2>&1 \
-        && echo "     есть незакоммиченная работа: ветка backup/auto"
+      if [ ! -d "$dst/.git" ]; then clone "$url" "$dst" && open_branch "$slug" "$dst" || { failed+=("$slug"); echo "  $n/$total $slug НЕ СКАЧАН"; continue; }; fi
     else
       v=$HOME/vault/$slug
-      [ -d "$v/.git" ] || git clone -q "https://github.com/$OWNER/p-$slug.git" "$v"
+      clone "$url" "$v" || { failed+=("$slug"); echo "  $n/$total $slug НЕ СКАЧАН"; continue; }
       mkdir -p "$dst"; rsync -rlt --exclude=/.git/ "$v/" "$dst/"
     fi
-    n=$((n+1)); echo "  $n/$total $slug -> $dst"
+    echo "  $n/$total $slug -> $dst"
   done < <(jq -r '.products[]|[.slug,.kind,.src]|@tsv' "$M")
-  done_ products
+  if [ ${#failed[@]} -eq 0 ]; then done_ products
+  else say "Не скачались: ${failed[*]}. Остальное продолжаю. Запусти команду ещё раз, она докачает только их."; fi
 fi
 
 if [ "${RESTORE_SKIP_HEAVY:-0}" != 1 ] && step heavy "Тяжёлые файлы, ключи, базы"; then
-  T=$HOME/.restore-heavy; rm -rf "$T"; mkdir -p "$T/parts" "$T/x"
+  T=$HOME/.restore-heavy; rm -rf "$T/x"; mkdir -p "$T/parts" "$T/x"
   tag=$(gh release list --repo "$OWNER/heavy-vault" --exclude-drafts --limit 1 --json tagName -q '.[0].tagName')
-  gh release download "$tag" --repo "$OWNER/heavy-vault" -D "$T/parts"
+  # 5 GB: a part that is already here in full is not downloaded again after a lost connection
+  get_parts() {
+    local name size bad=0
+    while IFS=$'\t' read -r name size; do
+      [ "$(stat -c %s "$T/parts/$name" 2>/dev/null || echo 0)" = "$size" ] && continue
+      gh release download "$tag" --repo "$OWNER/heavy-vault" -D "$T/parts" -p "$name" --clobber </dev/null || bad=1
+    done < <(gh release view "$tag" --repo "$OWNER/heavy-vault" --json assets -q '.assets[]|[.name,.size]|@tsv')
+    [ "$bad" = 0 ] && ls "$T"/parts/heavy.tar.gpg.* >/dev/null 2>&1
+  }
+  get_parts || get_parts || get_parts || { say "Архив скачался не весь. Запусти команду ещё раз, готовые части останутся."; exit 1; }
   ok=0
   for try in 1 2 3; do
     cat "$T"/parts/heavy.tar.gpg.* | dec | tar -C "$T/x" -xf - && { ok=1; break; }
